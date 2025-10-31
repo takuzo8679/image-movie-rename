@@ -1,9 +1,7 @@
-
-
 import os
 import shutil
 import subprocess
-from datetime import datetime
+from datetime import datetime, timezone
 
 try:
     from PIL import Image
@@ -25,33 +23,38 @@ def get_exiftool_datetime(file_path):
     """exiftoolを使って撮影日時を取得する"""
     try:
         tags_to_try = [
-            'SubSecCreateDate',
             'SubSecDateTimeOriginal',
-            'CreateDate',
-            'DateTimeOriginal'
+            'DateTimeOriginal',
+            'SubSecCreateDate',
+            'CreateDate'
         ]
+        # .%f (ミリ秒) と %z (タイムゾーン) を両方同時にパースするのはstrptimeの挙動が不安定な場合があるため、
+        # まずはタイムゾーンを優先し、秒までの精度で試行する。
         for tag in tags_to_try:
-            cmd = ["exiftool", f"-{tag}", "-s3", "-d", "%Y-%m-%d %H:%M:%S.%f", file_path]
+            cmd = ["exiftool", f"-{tag}", "-s3", "-d", "%Y-%m-%d %H:%M:%S%z", file_path]
             result = subprocess.run(cmd, capture_output=True, text=True, check=False)
             
             if result.returncode == 0 and result.stdout.strip():
                 datestr = sanitize_datestr(result.stdout.strip())
                 if datestr:
                     try:
-                        return datetime.strptime(datestr, '%Y-%m-%d %H:%M:%S.%f')
+                        # タイムゾーン付きでパース
+                        return datetime.strptime(datestr, '%Y-%m-%d %H:%M:%S%z')
                     except ValueError:
                         try:
+                            # タイムゾーンなし（ナイーブな日時）としてパース
                             return datetime.strptime(datestr, '%Y-%m-%d %H:%M:%S')
                         except ValueError:
                             continue
 
-        cmd = ["exiftool", "-FileModifyDate", "-s3", "-d", "%Y-%m-%d %H:%M:%S.%f", file_path]
+        # FileModifyDateをフォールバックとして使用
+        cmd = ["exiftool", "-FileModifyDate", "-s3", "-d", "%Y-%m-%d %H:%M:%S%z", file_path]
         result = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if result.returncode == 0 and result.stdout.strip():
             datestr = sanitize_datestr(result.stdout.strip())
             if datestr:
                 try:
-                    return datetime.strptime(datestr, '%Y-%m-%d %H:%M:%S.%f')
+                    return datetime.strptime(datestr, '%Y-%m-%d %H:%M:%S%z')
                 except ValueError:
                     try:
                         return datetime.strptime(datestr, '%Y-%m-%d %H:%M:%S')
@@ -87,6 +90,49 @@ def get_pillow_datetime(image_path):
         return None
     return None
 
+def get_datetime_from_filename(filename):
+    """特定のフォーマットのファイル名から日時を解析する"""
+    # Google Pixel形式: PXL_YYYYMMDD_HHMMSSmmm.mp4 (UTC)
+    if filename.startswith('PXL_'):
+        try:
+            base = os.path.splitext(filename)[0]
+            parts = base.split('_')
+            if len(parts) >= 3:
+                datetime_str = parts[1] + parts[2]
+                dt_str_main = datetime_str[:14]
+                milliseconds = int(datetime_str[14:17]) # ミリ秒は3桁
+                utc_dt = datetime.strptime(dt_str_main, '%Y%m%d%H%M%S').replace(
+                    microsecond=milliseconds * 1000,
+                    tzinfo=timezone.utc
+                )
+                return utc_dt.astimezone(None)
+        except (IndexError, ValueError):
+            pass # 解析失敗時は次の形式へ
+
+    # 一般的な形式: YYYY-MM-DD_HH-MM-SS_mmm.ext (Local Time)
+    # HEIC/HEIF/MOV/JPEGファイルなど、ファイル名の信頼性が高い場合に限定
+    if filename.lower().endswith(('.heic', '.heif', '.mov', '.jpg', '.jpeg')):
+        try:
+            base = os.path.splitext(filename)[0]
+            parts = base.split('_')
+            if len(parts) == 3:
+                date_part, time_part, ms_part = parts
+                # 形式をより厳密にチェック
+                datetime.strptime(date_part, '%Y-%m-%d')
+                datetime.strptime(time_part, '%H-%M-%S') # ハイフン形式の時刻を検証
+                if not ms_part.isdigit():
+                    raise ValueError("Millisecond part is not a digit.")
+
+                # strptime用にハイフンをコロンに置換
+                time_part_fixed = time_part.replace('-', ':')
+                dt_str = f"{date_part} {time_part_fixed}"
+                milliseconds = int(ms_part)
+                return datetime.strptime(dt_str, '%Y-%m-%d %H:%M:%S').replace(microsecond=milliseconds * 1000)
+        except (IndexError, ValueError):
+            pass # 解析失敗時はNoneを返す
+
+    return None
+
 def main():
     """メイン処理"""
     in_dir = "in"
@@ -106,13 +152,18 @@ def main():
         if not os.path.isfile(in_path) or filename.startswith('.'):
             continue
 
-        creation_time = None
-        
-        creation_time = get_exiftool_datetime(in_path)
+        # 優先順位1: ファイル名から日時を取得
+        creation_time = get_datetime_from_filename(filename)
 
+        # 優先順位2: exiftoolでメタデータから日時を取得
+        if not creation_time:
+            creation_time = get_exiftool_datetime(in_path)
+
+        # 優先順位3: Pillowでメタデータから日時を取得
         if not creation_time:
             creation_time = get_pillow_datetime(in_path)
         
+        # 優先順位4: ファイルの最終更新日時を取得
         if not creation_time:
             try:
                 mtime = os.path.getmtime(in_path)
@@ -127,7 +178,7 @@ def main():
 
         _, extension = os.path.splitext(filename)
         milliseconds = f"{creation_time.microsecond // 1000:03d}"
-        base_new_filename = creation_time.strftime("%Y%m%d%H%M%S") + milliseconds
+        base_new_filename = creation_time.strftime("%Y-%m-%d_%H-%M-%S") + f"_{milliseconds}"
         
         new_filename = base_new_filename + extension
         out_path = os.path.join(out_dir, new_filename)
